@@ -199,6 +199,8 @@ export class ListRenderer extends Component {
         const key = this.createViewKey();
         this.keyOptionalFields = `optional_fields,${key}`;
         this.keyDebugOpenView = `debug_open_view,${key}`;
+        this.keyColumnOrder = `column_order,${key}`;
+        this.columnOrder = this.getStoredColumnOrder();
         this.cellClassByColumn = {};
         this.groupByButtons = this.props.archInfo.groupBy.buttons;
         const onGlobalClick = this.onGlobalClick.bind(this);
@@ -244,7 +246,9 @@ export class ListRenderer extends Component {
         this.columns = [];
         onWillRender(() => {
             this.editedRecord.set(this.props.list.editedRecord);
-            this.allColumns = this.processAllColumn(this.props.archInfo.columns, this.props.list);
+            this.allColumns = this.applyColumnOrder(
+                this.processAllColumn(this.props.archInfo.columns, this.props.list)
+            );
             Object.assign(this.optionalActiveFields, this.computeOptionalActiveFields());
             this.debugOpenView.set(
                 exprToBoolean(browser.localStorage.getItem(this.keyDebugOpenView))
@@ -328,6 +332,27 @@ export class ListRenderer extends Component {
             },
             onDragEnd: (params) => this.sortStop(params),
             onDrop: (params) => this.sortDrop(dataRowId, params),
+        });
+
+        // Columns can be reordered by dragging their header
+        useSortable({
+            enable: () =>
+                !this.props.list.model.useSampleModel &&
+                !this.uiService.isSmall &&
+                !this.columnWidths.resizing,
+            ref: this.rootRef,
+            elements: ".o_list_table > thead > tr > th.o_list_column_movable",
+            ignore: ".o_resize",
+            cursor: "grabbing",
+            placeholderClasses: ["d-table-cell", "o_list_column_placeholder"],
+            onWillStartDrag: () => {
+                if (this.editedRecord()) {
+                    this.props.list.leaveEditMode();
+                }
+            },
+            onDragStart: (params) => this.onColumnDragStart(params),
+            onDragEnd: (params) => this.onColumnDragEnd(params),
+            onDrop: (params) => this.onColumnDrop(params),
         });
 
         if (this.env.searchModel) {
@@ -453,6 +478,7 @@ export class ListRenderer extends Component {
     get hasActionsColumn() {
         return !!(
             this.displayOptionalFields ||
+            this.hasCustomColumnOrder ||
             this.activeActions.onDelete ||
             this.hasOptionalOpenFormViewColumn ||
             // spare some space to display the cog icon in group headers
@@ -2600,6 +2626,152 @@ export class ListRenderer extends Component {
             field: this.fields[column.name],
             fieldInfo: column,
         });
+    }
+
+    /**
+     * @returns {string[]} the names of the columns, in the order set by the user
+     */
+    getStoredColumnOrder() {
+        try {
+            const order = JSON.parse(browser.localStorage.getItem(this.keyColumnOrder));
+            return Array.isArray(order) ? order : [];
+        } catch {
+            return [];
+        }
+    }
+
+    get hasCustomColumnOrder() {
+        return this.columnOrder.length > 0;
+    }
+
+    /**
+     * @param {Column} column
+     * @returns {boolean} whether the column can be moved by dragging its header
+     */
+    isMovableColumn(column) {
+        const isMovableType =
+            (column.type === "field" && column.widget !== "handle") ||
+            column.type === "column_group";
+        return isMovableType && Boolean(column.name);
+    }
+
+    /**
+     * Sorts the columns according to the order set by the user. The movable columns that are in
+     * the stored order follow that order. Each other column (not movable, or not in the stored
+     * order, e.g. a field added to the arch since then) is put right after the column that
+     * precedes it in the arch.
+     *
+     * @param {Column[]} columns columns in the arch order
+     * @returns {Column[]}
+     */
+    applyColumnOrder(columns) {
+        if (!this.hasCustomColumnOrder) {
+            return columns;
+        }
+        const movableColumns = new Map();
+        for (const column of columns) {
+            if (this.isMovableColumn(column) && !movableColumns.has(column.name)) {
+                movableColumns.set(column.name, column);
+            }
+        }
+        const orderedColumns = [...new Set(this.columnOrder)]
+            .filter((name) => movableColumns.has(name))
+            .map((name) => movableColumns.get(name));
+        const placedColumns = new Set(orderedColumns);
+        let previousColumn = null;
+        for (const column of columns) {
+            if (!placedColumns.has(column)) {
+                const index = previousColumn ? orderedColumns.indexOf(previousColumn) + 1 : 0;
+                orderedColumns.splice(index, 0, column);
+                placedColumns.add(column);
+            }
+            previousColumn = column;
+        }
+        return orderedColumns;
+    }
+
+    /**
+     * Maps the header cells to their column, and takes the dragged header out of its row.
+     *
+     * The dragged header follows the pointer with a fixed position, but the browser still
+     * gives it a slot in the table grid: the row would get one column more than the body rows,
+     * and the body cells would no longer be under their header. Moving it to the thead (it
+     * stays styled as a list header) leaves the placeholder alone in its slot.
+     *
+     * @param {Object} params
+     * @param {HTMLElement} params.element
+     */
+    onColumnDragStart({ element }) {
+        const row = element.parentElement;
+        const columnOffset = this.hasSelectors ? 1 : 0;
+        const headers = [...row.children].filter(
+            (el) => !el.classList.contains("o_list_column_placeholder")
+        );
+        this.columnDrag = {
+            columnsByHeader: new Map(
+                headers.map((th, index) => [th, this.columns[index - columnOffset]])
+            ),
+            row,
+            nextSibling: element.nextSibling,
+        };
+        row.parentElement.appendChild(element);
+    }
+
+    /**
+     * Puts the dragged header back in its row, before the next render.
+     *
+     * @param {Object} params
+     * @param {HTMLElement} params.element
+     */
+    onColumnDragEnd({ element }) {
+        const { row, nextSibling } = this.columnDrag;
+        row.insertBefore(element, nextSibling?.parentElement === row ? nextSibling : null);
+        this.columnDrag = null;
+    }
+
+    /**
+     * Moves the dragged column after the column that precedes it once dropped, then stores the
+     * new order of the columns.
+     *
+     * @param {Object} params
+     * @param {HTMLElement} params.element
+     * @param {HTMLElement | null} params.previous
+     */
+    onColumnDrop({ element, previous }) {
+        const { columnsByHeader } = this.columnDrag;
+        const draggedColumn = columnsByHeader.get(element);
+        if (!draggedColumn) {
+            return;
+        }
+        const previousColumn = previous && columnsByHeader.get(previous);
+        const columns = this.allColumns.filter((column) => column !== draggedColumn);
+        let index;
+        if (previousColumn) {
+            index = columns.indexOf(previousColumn) + 1;
+        } else {
+            // dropped before the first visible column
+            const firstColumn = this.columns.find((column) => column !== draggedColumn);
+            index = firstColumn ? columns.indexOf(firstColumn) : 0;
+        }
+        columns.splice(index, 0, draggedColumn);
+        if (columns.every((column, i) => column === this.allColumns[i])) {
+            // dropped back at its place
+            return;
+        }
+        this.columnOrder = columns
+            .filter((column) => this.isMovableColumn(column))
+            .map((column) => column.name);
+        browser.localStorage.setItem(this.keyColumnOrder, JSON.stringify(this.columnOrder));
+        render(this);
+    }
+
+    /**
+     * Forgets the order set by the user: the columns follow the arch again.
+     */
+    resetColumnOrder() {
+        this.columnOrder = [];
+        browser.localStorage.removeItem(this.keyColumnOrder);
+        render(this);
     }
 
     onColumnTitleMouseUp() {
